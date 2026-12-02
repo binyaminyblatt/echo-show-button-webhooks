@@ -15,6 +15,8 @@ It fixes the top mute button acting as a screen-off power button and exposes all
   - `webhook_volume_down` / `webhook_volume_down_double_press` / `webhook_volume_down_hold`
   - `webhook_mic_muted` / `webhook_mic_unmuted` — Hardware mic privacy latch (`gpio-privacy-state`, synced on boot + live changes)
   - `webhook_camera_closed` / `webhook_camera_open` — Physical camera shutter slider (`SW_CAMERA_LENS_COVER`, synced on boot + live changes)
+- **Periodic State Polling (`poll_interval_s`):** Re-checks GPIO switch states every `poll_interval_s` seconds (default `30`, `0` to disable) and reports any state changes.
+- **Optional Two-Way Home Assistant Mute Sync:** Set `ha_url`, `ha_token`, and `ha_mute_entity` in `echo_btn.conf` to periodically poll a Home Assistant switch/boolean and sync Android's OS-level mic mute (`FromApi`) to match (when the hardware privacy latch isn't engaged).
 - **Live Config Reload:** Send `SIGHUP` (`killall -HUP echo_btn_daemon`) after editing `echo_btn.conf` to reload without rebooting.
 
 ## Installation

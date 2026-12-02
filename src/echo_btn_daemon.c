@@ -28,8 +28,12 @@ typedef struct {
     char mic_unmuted[MAX_URL];
     char camera_closed[MAX_URL];
     char camera_open[MAX_URL];
+    char ha_url[MAX_URL];
+    char ha_token[MAX_URL];
+    char ha_mute_entity[256];
     int double_press_ms;
     int long_press_ms;
+    int poll_interval_s;
 } Config;
 
 typedef struct {
@@ -41,6 +45,8 @@ typedef struct {
 
 static Config g_cfg;
 static volatile sig_atomic_t g_reload = 0;
+static int g_last_mic_state = -1;
+static int g_last_cam_state = -1;
 
 static void on_sighup(int sig) {
     (void)sig;
@@ -58,6 +64,7 @@ static void load_config(const char *path) {
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.double_press_ms = 600;
     g_cfg.long_press_ms = 800;
+    g_cfg.poll_interval_s = 30;
 
     FILE *f = fopen(path, "r");
     if (!f) return;
@@ -85,12 +92,18 @@ static void load_config(const char *path) {
         else if (strcmp(key, "webhook_mic_unmuted") == 0) snprintf(g_cfg.mic_unmuted, MAX_URL, "%s", val);
         else if (strcmp(key, "webhook_camera_closed") == 0) snprintf(g_cfg.camera_closed, MAX_URL, "%s", val);
         else if (strcmp(key, "webhook_camera_open") == 0) snprintf(g_cfg.camera_open, MAX_URL, "%s", val);
+        else if (strcmp(key, "ha_url") == 0) snprintf(g_cfg.ha_url, MAX_URL, "%s", val);
+        else if (strcmp(key, "ha_token") == 0) snprintf(g_cfg.ha_token, MAX_URL, "%s", val);
+        else if (strcmp(key, "ha_mute_entity") == 0) snprintf(g_cfg.ha_mute_entity, sizeof(g_cfg.ha_mute_entity), "%s", val);
         else if (strcmp(key, "double_press_ms") == 0) {
             int v = atoi(val);
             if (v > 0) g_cfg.double_press_ms = v;
         } else if (strcmp(key, "long_press_ms") == 0) {
             int v = atoi(val);
             if (v > 0) g_cfg.long_press_ms = v;
+        } else if (strcmp(key, "poll_interval_s") == 0) {
+            int v = atoi(val);
+            if (v >= 0) g_cfg.poll_interval_s = v;
         }
     }
     fclose(f);
@@ -148,16 +161,64 @@ static int get_switch_state(int fd, int sw_code) {
     return (sw_bits[sw_code / 8] >> (sw_code % 8)) & 1;
 }
 
-static void sync_initial_states(int fd_state, int fd_keys) {
-    if (fd_state >= 0) {
-        int s = get_switch_state(fd_state, 0x0e);
-        if (s == 1) post_webhook(g_cfg.mic_muted);
-        else if (s == 0) post_webhook(g_cfg.mic_unmuted);
+static void report_mic_state(int s) {
+    if (s < 0 || s == g_last_mic_state) return;
+    g_last_mic_state = s;
+    post_webhook(s ? g_cfg.mic_muted : g_cfg.mic_unmuted);
+}
+
+static void report_cam_state(int c) {
+    if (c < 0 || c == g_last_cam_state) return;
+    g_last_cam_state = c;
+    post_webhook(c ? g_cfg.camera_closed : g_cfg.camera_open);
+}
+
+static void poll_gpio_states(int fd_state, int fd_keys) {
+    if (fd_state >= 0) report_mic_state(get_switch_state(fd_state, 0x0e));
+    if (fd_keys >= 0) report_cam_state(get_switch_state(fd_keys, SW_CAMERA_LENS_COVER));
+}
+
+static int get_android_mic_api_muted(int *from_switch_out) {
+    FILE *fp = popen("/system/bin/dumpsys audio | /system/bin/grep 'mic mute'", "r");
+    if (!fp) return -1;
+    char line[256] = {0};
+    int api_muted = -1;
+    if (fgets(line, sizeof(line), fp) != NULL) {
+        if (from_switch_out) *from_switch_out = (strstr(line, "FromSwitch=true") != NULL) ? 1 : 0;
+        if (strstr(line, "FromApi=true") != NULL) api_muted = 1;
+        else if (strstr(line, "FromApi=false") != NULL) api_muted = 0;
     }
-    if (fd_keys >= 0) {
-        int c = get_switch_state(fd_keys, SW_CAMERA_LENS_COVER);
-        if (c == 1) post_webhook(g_cfg.camera_closed);
-        else if (c == 0) post_webhook(g_cfg.camera_open);
+    pclose(fp);
+    return api_muted;
+}
+
+static void sync_ha_to_device_mute(void) {
+    if (!g_cfg.ha_url[0] || !g_cfg.ha_token[0] || !g_cfg.ha_mute_entity[0]) return;
+
+    char cmd[1280];
+    snprintf(cmd, sizeof(cmd),
+             "/system/bin/curl -s -m 3 -H \"Authorization: Bearer %s\" \"%s/api/states/%s\"",
+             g_cfg.ha_token, g_cfg.ha_url, g_cfg.ha_mute_entity);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return;
+    char resp[2048] = {0};
+    size_t n = fread(resp, 1, sizeof(resp) - 1, fp);
+    pclose(fp);
+    if (n == 0) return;
+
+    int want_muted = -1;
+    if (strstr(resp, "\"state\":\"on\"") || strstr(resp, "\"state\": \"on\"")) want_muted = 1;
+    else if (strstr(resp, "\"state\":\"off\"") || strstr(resp, "\"state\": \"off\"")) want_muted = 0;
+    if (want_muted < 0) return;
+
+    int from_switch = 0;
+    int api_muted = get_android_mic_api_muted(&from_switch);
+    if (api_muted < 0) return;
+
+    // Can only toggle Android's FromApi mute when the hardware latch (FromSwitch) is off
+    if (!from_switch && api_muted != want_muted) {
+        int rc = system("/system/bin/input keyevent 91 >/dev/null 2>&1");
+        (void)rc;
     }
 }
 
@@ -205,7 +266,8 @@ int main(int argc, char **argv) {
         sleep(1);
     }
 
-    sync_initial_states(fd_state, fd_keys);
+    poll_gpio_states(fd_state, fd_keys);
+    long long last_poll_ms = now_ms();
 
     struct pollfd pfds[3];
     int nfds = 0;
@@ -223,11 +285,15 @@ int main(int argc, char **argv) {
     while (1) {
         if (g_reload) {
             g_reload = 0;
+            g_last_mic_state = -1;
+            g_last_cam_state = -1;
             load_config(cfg_path);
-            sync_initial_states(fd_state, fd_keys);
+            poll_gpio_states(fd_state, fd_keys);
+            sync_ha_to_device_mute();
+            last_poll_ms = now_ms();
         }
 
-        int timeout = -1;
+        int timeout = (g_cfg.poll_interval_s > 0) ? (g_cfg.poll_interval_s * 1000) : -1;
         if ((vol_up.down && !vol_up.hold_fired && g_cfg.volume_up_hold[0]) ||
             (vol_dn.down && !vol_dn.hold_fired && g_cfg.volume_down_hold[0])) {
             timeout = 50;
@@ -247,12 +313,18 @@ int main(int argc, char **argv) {
             post_webhook(g_cfg.volume_down_hold);
         }
 
+        if (g_cfg.poll_interval_s > 0 && (now - last_poll_ms) >= (long long)g_cfg.poll_interval_s * 1000LL) {
+            last_poll_ms = now;
+            poll_gpio_states(fd_state, fd_keys);
+            sync_ha_to_device_mute();
+        }
+
         if (r <= 0) continue;
 
         if (idx_state >= 0 && (pfds[idx_state].revents & POLLIN)) {
             while (read(fd_state, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_SW && ev.code == 0x0e) {
-                    post_webhook(ev.value ? g_cfg.mic_muted : g_cfg.mic_unmuted);
+                    report_mic_state(ev.value ? 1 : 0);
                 }
             }
         }
@@ -276,7 +348,7 @@ int main(int argc, char **argv) {
                                    g_cfg.volume_down, g_cfg.volume_down_double_press, g_cfg.volume_down_hold);
                     }
                 } else if (ev.type == EV_SW && ev.code == SW_CAMERA_LENS_COVER) {
-                    post_webhook(ev.value ? g_cfg.camera_closed : g_cfg.camera_open);
+                    report_cam_state(ev.value ? 1 : 0);
                 }
             }
         }
