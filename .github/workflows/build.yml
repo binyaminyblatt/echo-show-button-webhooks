@@ -1,0 +1,48 @@
+name: Build Magisk Module
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - name: Compile echo_btn_daemon (armeabi-v7a)
+        run: |
+          mkdir -p module/system/bin
+          "${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi30-clang" \
+            -O2 -Wall -Wextra -o module/system/bin/echo_btn_daemon src/echo_btn_daemon.c
+
+      - name: Package Magisk Module ZIP
+        run: |
+          cd module
+          chmod 755 service.sh system/bin/echo_btn_daemon
+          zip -r9 ../echo-show-button-webhooks.zip .
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-show-button-webhooks
+          path: echo-show-button-webhooks.zip
+
+      - name: Publish Release on Tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: echo-show-button-webhooks.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

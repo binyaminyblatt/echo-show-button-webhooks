@@ -1,0 +1,6 @@
+id=echo_mute_button
+name=Echo Show Button Webhooks
+version=v1.0.0
+versionCode=1
+author=binyaminyblatt
+description=Remaps Echo Show mute button from POWER to WAKEUP and exposes all hardware buttons and GPIO switches as configurable Home Assistant webhooks.
