@@ -28,6 +28,7 @@ typedef struct {
     char mic_unmuted[MAX_URL];
     char camera_closed[MAX_URL];
     char camera_open[MAX_URL];
+    char stop_word[MAX_URL];
     char ha_url[MAX_URL];
     char ha_token[MAX_URL];
     char ha_mute_entity[256];
@@ -92,6 +93,7 @@ static void load_config(const char *path) {
         else if (strcmp(key, "webhook_mic_unmuted") == 0) snprintf(g_cfg.mic_unmuted, MAX_URL, "%s", val);
         else if (strcmp(key, "webhook_camera_closed") == 0) snprintf(g_cfg.camera_closed, MAX_URL, "%s", val);
         else if (strcmp(key, "webhook_camera_open") == 0) snprintf(g_cfg.camera_open, MAX_URL, "%s", val);
+        else if (strcmp(key, "webhook_stop_word") == 0) snprintf(g_cfg.stop_word, MAX_URL, "%s", val);
         else if (strcmp(key, "ha_url") == 0) snprintf(g_cfg.ha_url, MAX_URL, "%s", val);
         else if (strcmp(key, "ha_token") == 0) snprintf(g_cfg.ha_token, MAX_URL, "%s", val);
         else if (strcmp(key, "ha_mute_entity") == 0) snprintf(g_cfg.ha_mute_entity, sizeof(g_cfg.ha_mute_entity), "%s", val);
@@ -128,6 +130,47 @@ static void post_webhook(const char *url) {
         }
         execl("/system/bin/curl", "curl", "-s", "-m", "3", "-X", "POST", url, (char *)NULL);
         _exit(127);
+    }
+}
+
+static int open_logcat_stop_word_pipe(pid_t *child_pid) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 2);
+            close(devnull);
+        }
+        execl("/system/bin/logcat", "logcat", "-v", "brief", "-T", "1",
+              "SatelliteWakeWorkHandler:D", "*:S", (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int flags = fcntl(pfd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
+    *child_pid = pid;
+    return pfd[0];
+}
+
+static void close_logcat_pipe(int *fd_logcat, pid_t *logcat_pid) {
+    if (*fd_logcat >= 0) {
+        close(*fd_logcat);
+        *fd_logcat = -1;
+    }
+    if (*logcat_pid > 0) {
+        kill(*logcat_pid, SIGTERM);
+        *logcat_pid = -1;
     }
 }
 
@@ -269,13 +312,13 @@ int main(int argc, char **argv) {
     poll_gpio_states(fd_state, fd_keys);
     long long last_poll_ms = now_ms();
 
-    struct pollfd pfds[3];
-    int nfds = 0;
-    int idx_state = -1, idx_priv = -1, idx_keys = -1;
-    if (fd_state >= 0) { idx_state = nfds; pfds[nfds].fd = fd_state; pfds[nfds].events = POLLIN; nfds++; }
-    if (fd_priv >= 0)  { idx_priv  = nfds; pfds[nfds].fd = fd_priv;  pfds[nfds].events = POLLIN; nfds++; }
-    if (fd_keys >= 0)  { idx_keys  = nfds; pfds[nfds].fd = fd_keys;  pfds[nfds].events = POLLIN; nfds++; }
-    if (nfds == 0) return 1;
+    int fd_logcat = -1;
+    pid_t logcat_pid = -1;
+    char log_line[1024];
+    size_t log_len = 0;
+    if (g_cfg.stop_word[0]) {
+        fd_logcat = open_logcat_stop_word_pipe(&logcat_pid);
+    }
 
     KeyState mute_ks = {0, 0, 0, 0};
     KeyState vol_up = {0, 0, 0, 0};
@@ -290,8 +333,26 @@ int main(int argc, char **argv) {
             load_config(cfg_path);
             poll_gpio_states(fd_state, fd_keys);
             sync_ha_to_device_mute();
+            if (!g_cfg.stop_word[0]) {
+                close_logcat_pipe(&fd_logcat, &logcat_pid);
+                log_len = 0;
+            }
             last_poll_ms = now_ms();
         }
+
+        if (g_cfg.stop_word[0] && fd_logcat < 0) {
+            log_len = 0;
+            fd_logcat = open_logcat_stop_word_pipe(&logcat_pid);
+        }
+
+        struct pollfd pfds[4];
+        int nfds = 0;
+        int idx_state = -1, idx_priv = -1, idx_keys = -1, idx_logcat = -1;
+        if (fd_state >= 0)  { idx_state  = nfds; pfds[nfds].fd = fd_state;  pfds[nfds].events = POLLIN; nfds++; }
+        if (fd_priv >= 0)   { idx_priv   = nfds; pfds[nfds].fd = fd_priv;   pfds[nfds].events = POLLIN; nfds++; }
+        if (fd_keys >= 0)   { idx_keys   = nfds; pfds[nfds].fd = fd_keys;   pfds[nfds].events = POLLIN; nfds++; }
+        if (fd_logcat >= 0) { idx_logcat = nfds; pfds[nfds].fd = fd_logcat; pfds[nfds].events = POLLIN; nfds++; }
+        if (nfds == 0) return 1;
 
         int timeout = (g_cfg.poll_interval_s > 0) ? (g_cfg.poll_interval_s * 1000) : -1;
         if ((vol_up.down && !vol_up.hold_fired && g_cfg.volume_up_hold[0]) ||
@@ -350,6 +411,32 @@ int main(int argc, char **argv) {
                 } else if (ev.type == EV_SW && ev.code == SW_CAMERA_LENS_COVER) {
                     report_cam_state(ev.value ? 1 : 0);
                 }
+            }
+        }
+
+        if (idx_logcat >= 0 && (pfds[idx_logcat].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char buf[512];
+            ssize_t n;
+            int eof = 0;
+            while ((n = read(fd_logcat, buf, sizeof(buf))) > 0) {
+                for (ssize_t i = 0; i < n; i++) {
+                    if (buf[i] == '\n') {
+                        log_line[log_len] = '\0';
+                        if (strstr(log_line, "Stop word detected:") != NULL) {
+                            post_webhook(g_cfg.stop_word);
+                        }
+                        log_len = 0;
+                    } else if (log_len + 1 < sizeof(log_line)) {
+                        log_line[log_len++] = buf[i];
+                    }
+                }
+            }
+            if (n == 0 || (pfds[idx_logcat].revents & (POLLHUP | POLLERR))) {
+                eof = 1;
+            }
+            if (eof) {
+                close_logcat_pipe(&fd_logcat, &logcat_pid);
+                log_len = 0;
             }
         }
     }
