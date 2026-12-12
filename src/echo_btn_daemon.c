@@ -277,6 +277,19 @@ static int get_hw_privacy_state(void) {
     return -1;
 }
 
+static void sync_ha_hw_mute_state(int hw_latched) {
+    if (!g_cfg.ha_url[0] || !g_cfg.ha_token[0] || !g_cfg.ha_hw_mute_entity[0]) return;
+    char cmd[1536];
+    const char *svc = hw_latched ? "turn_on" : "turn_off";
+    snprintf(cmd, sizeof(cmd),
+             "/system/bin/curl -s -m 3 -X POST -H \"Authorization: Bearer %s\" "
+             "-H \"Content-Type: application/json\" "
+             "-d '{\"entity_id\":\"%s\"}' \"%s/api/services/input_boolean/%s\" >/dev/null 2>&1",
+             g_cfg.ha_token, g_cfg.ha_hw_mute_entity, g_cfg.ha_url, svc);
+    int rc = system(cmd);
+    (void)rc;
+}
+
 static void sync_ha_to_device_hw_mute(void) {
     if (!g_cfg.ha_url[0] || !g_cfg.ha_token[0] || !g_cfg.ha_hw_mute_entity[0]) return;
 
@@ -291,17 +304,24 @@ static void sync_ha_to_device_hw_mute(void) {
     pclose(fp);
     if (n == 0) return;
 
-    int want_latched = 0;
+    int want_latched = -1;
     if (strstr(resp, "\"state\":\"on\"") || strstr(resp, "\"state\": \"on\"")) want_latched = 1;
-    if (!want_latched) return;
+    else if (strstr(resp, "\"state\":\"off\"") || strstr(resp, "\"state\": \"off\"")) want_latched = 0;
+    if (want_latched < 0) return;
+
+    int hw_state = get_hw_privacy_state();
+    if (hw_state < 0) return;
 
     // Hardware privacy latch is one-way in kernel (only a physical button press unlatches it)
-    if (get_hw_privacy_state() == 0) {
+    if (want_latched == 1 && hw_state == 0) {
         FILE *en = fopen("/sys/devices/platform/gpio-privacy/enable", "w");
         if (en) {
             fputs("1\n", en);
             fclose(en);
         }
+    } else if (want_latched == 0 && hw_state == 1) {
+        // Flip the HA switch back ON since software cannot unlatch the hardware privacy switch
+        sync_ha_hw_mute_state(1);
     }
 }
 
@@ -427,7 +447,9 @@ int main(int argc, char **argv) {
         if (idx_state >= 0 && (pfds[idx_state].revents & POLLIN)) {
             while (read(fd_state, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_SW && ev.code == 0x0e) {
-                    report_mic_state(ev.value ? 1 : 0);
+                    int s = ev.value ? 1 : 0;
+                    report_mic_state(s);
+                    sync_ha_hw_mute_state(s);
                 }
             }
         }
