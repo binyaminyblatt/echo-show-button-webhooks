@@ -32,6 +32,7 @@ typedef struct {
     char ha_url[MAX_URL];
     char ha_token[MAX_URL];
     char ha_mute_entity[256];
+    char ha_hw_mute_entity[256];
     int double_press_ms;
     int long_press_ms;
     int poll_interval_s;
@@ -97,6 +98,7 @@ static void load_config(const char *path) {
         else if (strcmp(key, "ha_url") == 0) snprintf(g_cfg.ha_url, MAX_URL, "%s", val);
         else if (strcmp(key, "ha_token") == 0) snprintf(g_cfg.ha_token, MAX_URL, "%s", val);
         else if (strcmp(key, "ha_mute_entity") == 0) snprintf(g_cfg.ha_mute_entity, sizeof(g_cfg.ha_mute_entity), "%s", val);
+        else if (strcmp(key, "ha_hw_mute_entity") == 0) snprintf(g_cfg.ha_hw_mute_entity, sizeof(g_cfg.ha_hw_mute_entity), "%s", val);
         else if (strcmp(key, "double_press_ms") == 0) {
             int v = atoi(val);
             if (v > 0) g_cfg.double_press_ms = v;
@@ -265,6 +267,44 @@ static void sync_ha_to_device_mute(void) {
     }
 }
 
+static int get_hw_privacy_state(void) {
+    FILE *fp = fopen("/sys/devices/platform/gpio-privacy/state", "r");
+    if (!fp) return -1;
+    int ch = fgetc(fp);
+    fclose(fp);
+    if (ch == '1') return 1;
+    if (ch == '0') return 0;
+    return -1;
+}
+
+static void sync_ha_to_device_hw_mute(void) {
+    if (!g_cfg.ha_url[0] || !g_cfg.ha_token[0] || !g_cfg.ha_hw_mute_entity[0]) return;
+
+    char cmd[1280];
+    snprintf(cmd, sizeof(cmd),
+             "/system/bin/curl -s -m 3 -H \"Authorization: Bearer %s\" \"%s/api/states/%s\"",
+             g_cfg.ha_token, g_cfg.ha_url, g_cfg.ha_hw_mute_entity);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return;
+    char resp[2048] = {0};
+    size_t n = fread(resp, 1, sizeof(resp) - 1, fp);
+    pclose(fp);
+    if (n == 0) return;
+
+    int want_latched = 0;
+    if (strstr(resp, "\"state\":\"on\"") || strstr(resp, "\"state\": \"on\"")) want_latched = 1;
+    if (!want_latched) return;
+
+    // Hardware privacy latch is one-way in kernel (only a physical button press unlatches it)
+    if (get_hw_privacy_state() == 0) {
+        FILE *en = fopen("/sys/devices/platform/gpio-privacy/enable", "w");
+        if (en) {
+            fputs("1\n", en);
+            fclose(en);
+        }
+    }
+}
+
 static void fire_press_and_double(KeyState *ks, long long now, const char *url_press, const char *url_double) {
     post_webhook(url_press);
     if (ks->last_press_ms > 0 && (now - ks->last_press_ms) <= g_cfg.double_press_ms) {
@@ -333,6 +373,7 @@ int main(int argc, char **argv) {
             load_config(cfg_path);
             poll_gpio_states(fd_state, fd_keys);
             sync_ha_to_device_mute();
+            sync_ha_to_device_hw_mute();
             if (!g_cfg.stop_word[0]) {
                 close_logcat_pipe(&fd_logcat, &logcat_pid);
                 log_len = 0;
@@ -378,6 +419,7 @@ int main(int argc, char **argv) {
             last_poll_ms = now;
             poll_gpio_states(fd_state, fd_keys);
             sync_ha_to_device_mute();
+            sync_ha_to_device_hw_mute();
         }
 
         if (r <= 0) continue;
